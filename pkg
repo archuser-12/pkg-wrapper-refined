@@ -1,0 +1,263 @@
+#!/bin/sh
+
+# Detect privilege escalation (doas -> sudo -> direct if root)
+if [ "$(id -u)" -eq 0 ]; then
+  PRIV=""
+elif command -v doas >/dev/null 2>&1; then
+  PRIV="doas"
+elif command -v sudo >/dev/null 2>&1; then
+  PRIV="sudo"
+else
+  echo "Error: Neither doas nor sudo found." >&2
+  exit 1
+fi
+
+# Detect package manager backend
+if command -v pacman >/dev/null 2>&1; then
+  BACKEND="pacman"
+elif command -v zypper >/dev/null 2>&1; then
+  BACKEND="zypper"
+elif command -v apt-get >/dev/null 2>&1; then
+  BACKEND="apt"
+elif command -v dnf >/dev/null 2>&1; then
+  BACKEND="dnf"
+elif command -v xbps-install >/dev/null 2>&1; then
+  BACKEND="xbps"
+else
+  echo "Error: Unsupported package manager." >&2
+  exit 1
+fi
+
+cmd="$1"
+[ $# -gt 0 ] && shift
+
+parse_flags() {
+  extra_flags=""
+  targets=""
+  force=0
+  all=0
+  for arg in "$@"; do
+    case "$arg" in
+      -y|--yes)
+        case "$BACKEND" in
+          pacman) extra_flags="$extra_flags --noconfirm" ;;
+          *)      extra_flags="$extra_flags -y" ;;
+        esac
+        ;;
+      -n|--dry-run)
+        case "$BACKEND" in
+          pacman)       extra_flags="$extra_flags --print" ;;
+          zypper|apt)   extra_flags="$extra_flags --dry-run" ;;
+          dnf)          extra_flags="$extra_flags --setopt=tsflags=test" ;;
+          xbps)         extra_flags="$extra_flags -n" ;;
+        esac
+        ;;
+      -q|--quiet)
+        extra_flags="$extra_flags -q"
+        ;;
+      -f|--force)
+        force=1
+        ;;
+      -a|--all)
+        all=1
+        ;;
+      *)
+        targets="$targets $arg"
+        ;;
+    esac
+  done
+}
+
+case "$cmd" in
+  install|in)
+    parse_flags "$@"
+    case "$BACKEND" in
+      pacman) [ "$force" -eq 1 ] && extra_flags="$extra_flags --overwrite '*'"; exec $PRIV pacman -S $extra_flags $targets ;;
+      zypper) [ "$force" -eq 1 ] && extra_flags="$extra_flags --force"; exec $PRIV zypper $extra_flags install $targets ;;
+      apt)    [ "$force" -eq 1 ] && extra_flags="$extra_flags --reinstall"; exec $PRIV apt-get install $extra_flags $targets ;;
+      dnf)    [ "$force" -eq 1 ] && extra_flags="$extra_flags --allowerasing"; exec $PRIV dnf install $extra_flags $targets ;;
+      xbps)   [ "$force" -eq 1 ] && extra_flags="$extra_flags -f"; exec $PRIV xbps-install -S $extra_flags $targets ;;
+    esac
+    ;;
+  add)
+    parse_flags "$@"
+    case "$BACKEND" in
+      pacman) [ "$force" -eq 1 ] && extra_flags="$extra_flags --overwrite '*'"; exec $PRIV pacman -U $extra_flags $targets ;;
+      zypper) [ "$force" -eq 1 ] && extra_flags="$extra_flags --force"; exec $PRIV zypper $extra_flags install --allow-unsigned-rpm $targets ;;
+      apt)    exec $PRIV apt-get install $extra_flags $targets ;;
+      dnf)    exec $PRIV dnf install $extra_flags $targets ;;
+      xbps)   echo "xbps requires a local repository index (xbps-rindex) to install local .xbps files." >&2; exit 1 ;;
+    esac
+    ;;
+  delete|remove|rm)
+    parse_flags "$@"
+    case "$BACKEND" in
+      pacman)
+        [ "$force" -eq 1 ] && exec $PRIV pacman -Rdd $extra_flags $targets
+        exec $PRIV pacman -Rns $extra_flags $targets
+        ;;
+      zypper) exec $PRIV zypper $extra_flags remove --clean-deps $targets ;;
+      apt)    exec $PRIV apt-get purge --auto-remove $extra_flags $targets ;;
+      dnf)    exec $PRIV dnf remove $extra_flags $targets ;;
+      xbps)   [ "$force" -eq 1 ] && extra_flags="$extra_flags -F"; exec $PRIV xbps-remove -R $extra_flags $targets ;;
+    esac
+    ;;
+  upgrade|upg)
+    parse_flags "$@"
+    case "$BACKEND" in
+      pacman) [ "$force" -eq 1 ] && extra_flags="$extra_flags --overwrite '*'"; exec $PRIV pacman -Syu $extra_flags $targets ;;
+      zypper) [ "$force" -eq 1 ] && extra_flags="$extra_flags --force"; exec $PRIV zypper $extra_flags dup $targets ;;
+      apt)    $PRIV apt-get update && exec $PRIV apt-get full-upgrade $extra_flags $targets ;;
+      dnf)    exec $PRIV dnf upgrade --refresh $extra_flags $targets ;;
+      xbps)   exec $PRIV xbps-install -Su $extra_flags $targets ;;
+    esac
+    ;;
+  update|up)
+    parse_flags "$@"
+    case "$BACKEND" in
+      pacman) echo "Running full upgrade ('pacman -Syu') to prevent partial upgrades..."; exec $PRIV pacman -Syu $extra_flags $targets ;;
+      zypper) exec $PRIV zypper $extra_flags refresh ;;
+      apt)    exec $PRIV apt-get update $extra_flags ;;
+      dnf)    exec $PRIV dnf check-update $extra_flags ;;
+      xbps)   exec $PRIV xbps-install -S $extra_flags ;;
+    esac
+    ;;
+  search|se)
+    case "$BACKEND" in
+      pacman) exec pacman -Ss "$@" ;;
+      zypper) exec zypper search "$@" ;;
+      apt)    exec apt-cache search "$@" ;;
+      dnf)    exec dnf search "$@" ;;
+      xbps)   exec xbps-query -Rs "$@" ;;
+    esac
+    ;;
+  info)
+    case "$BACKEND" in
+      pacman)
+        case "$1" in
+          -l) shift; exec pacman -Ql "$@" ;;
+          -f) shift; exec pacman -Si "$@" ;;
+          "") exec pacman -Q ;;
+          *)  exec pacman -Qi "$@" ;;
+        esac ;;
+      zypper)
+        case "$1" in
+          -l) shift; exec rpm -ql "$@" ;;
+          -f) shift; exec zypper info "$@" ;;
+          "") exec rpm -qa ;;
+          *)  exec rpm -qi "$@" ;;
+        esac ;;
+      apt)
+        case "$1" in
+          -l) shift; exec dpkg -L "$@" ;;
+          -f) shift; exec apt-cache show "$@" ;;
+          "") exec dpkg -l ;;
+          *)  exec dpkg -s "$@" ;;
+        esac ;;
+      dnf)
+        case "$1" in
+          -l) shift; exec rpm -ql "$@" ;;
+          -f) shift; exec dnf info "$@" ;;
+          "") exec rpm -qa ;;
+          *)  exec rpm -qi "$@" ;;
+        esac ;;
+      xbps)
+        case "$1" in
+          -l) shift; exec xbps-query -f "$@" ;;
+          -f) shift; exec xbps-query -R "$@" ;;
+          "") exec xbps-query -l ;;
+          *)  exec xbps-query "$@" ;;
+        esac ;;
+    esac
+    ;;
+  which)
+    case "$BACKEND" in
+      pacman)     exec pacman -Qo "$@" ;;
+      zypper|dnf) exec rpm -qf "$@" ;;
+      apt)        exec dpkg -S "$@" ;;
+      xbps)       exec xbps-query -o "$@" ;;
+    esac
+    ;;
+  check)
+    case "$BACKEND" in
+      pacman)     exec pacman -Qk "$@" ;;
+      zypper|dnf) exec rpm -V "$@" ;;
+      apt)        command -v debsums >/dev/null 2>&1 && exec debsums "$@" || { echo "Install 'debsums' first." >&2; exit 1; } ;;
+      xbps)       exec xbps-pkgdb "$@" ;;
+    esac
+    ;;
+  autoremove)
+    parse_flags "$@"
+    case "$BACKEND" in
+      pacman)
+        orphans=$(pacman -Qdtq)
+        [ -z "$orphans" ] && { echo "Nothing to autoremove."; exit 0; }
+        exec $PRIV pacman -Rns $extra_flags $orphans
+        ;;
+      zypper)
+        orphans=$(zypper packages --unneeded | awk -F'|' 'NR>4 && $3!="" {gsub(/ /,"",$3); print $3}')
+        [ -z "$orphans" ] && { echo "Nothing to autoremove."; exit 0; }
+        exec $PRIV zypper $extra_flags remove --clean-deps $orphans
+        ;;
+      apt)  exec $PRIV apt-get autoremove --purge $extra_flags ;;
+      dnf)  exec $PRIV dnf autoremove $extra_flags ;;
+      xbps) exec $PRIV xbps-remove -o $extra_flags ;;
+    esac
+    ;;
+  clean)
+    parse_flags "$@"
+    case "$BACKEND" in
+      pacman) [ "$all" -eq 1 ] && exec $PRIV pacman -Scc $extra_flags || exec $PRIV pacman -Sc $extra_flags ;;
+      zypper) [ "$all" -eq 1 ] && exec $PRIV zypper clean --all || exec $PRIV zypper clean ;;
+      apt)    [ "$all" -eq 1 ] && exec $PRIV apt-get clean || exec $PRIV apt-get autoclean ;;
+      dnf)    exec $PRIV dnf clean all ;;
+      xbps)   exec $PRIV xbps-remove -O $extra_flags ;;
+    esac
+    ;;
+  audit)
+    case "$BACKEND" in
+      pacman) command -v arch-audit >/dev/null 2>&1 && exec arch-audit "$@" || { echo "Install 'arch-audit' first." >&2; exit 1; } ;;
+      zypper) exec zypper list-patches --cve ;;
+      dnf)    exec dnf updateinfo list --security ;;
+      apt)    command -v debsecan >/dev/null 2>&1 && exec debsecan "$@" || { echo "Install 'debsecan' first." >&2; exit 1; } ;;
+      xbps)   echo "xbps does not have a built-in CVE audit command." >&2; exit 1 ;;
+    esac
+    ;;
+  stats)
+    case "$BACKEND" in
+      pacman)
+        echo "Installed packages: $(pacman -Q | wc -l)"
+        echo "Explicitly installed: $(pacman -Qe | wc -l)"
+        echo "Cache size: $(du -sh /var/cache/pacman/pkg 2>/dev/null | cut -f1)"
+        ;;
+      zypper)
+        echo "Installed packages: $(rpm -qa | wc -l)"
+        echo "Cache size: $(du -sh /var/cache/zypp 2>/dev/null | cut -f1)"
+        ;;
+      apt)
+        echo "Installed packages: $(dpkg-query -f '.\n' -W | wc -l)"
+        echo "Cache size: $(du -sh /var/cache/apt/archives 2>/dev/null | cut -f1)"
+        ;;
+      dnf)
+        echo "Installed packages: $(rpm -qa | wc -l)"
+        echo "Cache size: $(du -sh /var/cache/dnf /var/cache/libdnf5 2>/dev/null | cut -f1)"
+        ;;
+      xbps)
+        echo "Installed packages: $(xbps-query -l | wc -l)"
+        echo "Explicitly installed: $(xbps-query -m | wc -l)"
+        echo "Cache size: $(du -sh /var/cache/xbps 2>/dev/null | cut -f1)"
+        ;;
+    esac
+    ;;
+  "")
+    echo "Usage: pkg <install|add|delete|upgrade|update|search|info|which|check|autoremove|clean|audit|stats> [-y|-f|-n|-q|-a] [args]"
+    exit 1
+    ;;
+  *)
+    case "$BACKEND" in
+      apt)  exec apt-get "$cmd" "$@" ;;
+      xbps) exec xbps-query "$cmd" "$@" ;;
+      *)    exec "$BACKEND" "$cmd" "$@" ;;
+    esac
+    ;;
+esac
