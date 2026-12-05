@@ -6,4 +6,4 @@ to make this wrapper work run the following cmds:
 ~$ cd ~/pkg-wrapper
 ~# mv pkg /usr/local/bin/
 ~# chmod +x /usr/local/bin/pkg
-``
+```
